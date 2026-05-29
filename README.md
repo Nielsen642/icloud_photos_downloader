@@ -1,15 +1,47 @@
-# !!!! [Looking for MAINTAINER for this project](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/1305) !!!!
-
 # iCloud Photos Downloader [![Quality Checks](https://github.com/icloud-photos-downloader/icloud_photos_downloader/workflows/Quality%20Checks/badge.svg)](https://github.com/icloud-photos-downloader/icloud_photos_downloader/actions/workflows/quality-checks.yml) [![Build and Package](https://github.com/icloud-photos-downloader/icloud_photos_downloader/workflows/Produce%20Artifacts/badge.svg)](https://github.com/icloud-photos-downloader/icloud_photos_downloader/actions/workflows/produce-artifacts.yml) [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-- A command-line tool to download all your iCloud photos.
+A command-line tool to download all your iCloud photos.
+
 - Works on Linux, Windows, and macOS; laptop, desktop, and NAS
 - Available as an executable for direct downloading and through package managers/ecosystems ([Docker](https://icloud-photos-downloader.github.io/icloud_photos_downloader/install.html#docker), [PyPI](https://icloud-photos-downloader.github.io/icloud_photos_downloader/install.html#pypi), [AUR](https://icloud-photos-downloader.github.io/icloud_photos_downloader/install.html#aur), [npm](https://icloud-photos-downloader.github.io/icloud_photos_downloader/install.html#npm))
-- Developed and maintained by volunteers (we are always looking for [help](CONTRIBUTING.md)). 
+- Developed and maintained by volunteers (we are always looking for [help](CONTRIBUTING.md))
 
-See [Documentation](https://icloud-photos-downloader.github.io/icloud_photos_downloader/) for more details. Also, check [Issues](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues)
+See [Documentation](https://icloud-photos-downloader.github.io/icloud_photos_downloader/) for more details. Also, check [Issues](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues).
+
+> [!IMPORTANT]
+> The project is currently looking for a maintainer. See [issue #1305](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/1305).
 
 We aim to release new versions once a week (Friday), if there is something worth delivering.
+
+## New in 1.33.0 (Resilient Engine)
+
+- Unified retry + exponential backoff across metadata and downloads (`429`/`503` aware)
+- Adaptive throttling cooldown and bounded download workers (`--download-workers`)
+- Optional persistent SQLite task/checkpoint state (`--state-db`) for resumable long runs
+- Configurable streaming chunk size (`--download-chunk-bytes`)
+- Optional integrity verification (`--verify-size`, `--verify-checksum`)
+- JSON logging and run metrics export (`--log-format json`, `--metrics-json`)
+- State DB maintenance controls (`--state-db-prune-completed-days`, `--state-db-vacuum`)
+
+## Engine Modes
+
+| Mode | Best For |
+| --- | --- |
+| Classic (stateless) | Small libraries and simple one-off runs |
+| Stateful engine | Large libraries and long-running/resumable jobs |
+
+Stateful mode is enabled with `--state-db`. It stores per-asset tasks/checkpoints, supports deterministic resume after interruption, and requeues stale in-progress tasks safely on restart.
+
+Backward compatibility: if `--state-db` is not used, `icloudpd` behaves like previous stateless versions (filesystem skip-based behavior).
+
+### Key Performance and Resilience Flags
+
+- `--state-db [PATH]`
+- `--download-workers N`
+- `--max-retries N`
+- `--download-chunk-bytes N`
+- `--verify-size` / `--verify-checksum`
+- `--no-remote-count`
 
 ## iCloud Prerequisites
 
@@ -22,7 +54,7 @@ To make iCloud Photo Downloader work, ensure the iCloud account is configured wi
 ## Install and Run
 
 There are three ways to run `icloudpd`:
-1. Download executable for your platform from the GitHub [Release](https://github.com/icloud-photos-downloader/icloud_photos_downloader/releases/tag/v1.32.2) and run it
+1. Download executable for your platform from the GitHub [Release](https://github.com/icloud-photos-downloader/icloud_photos_downloader/releases/tag/v1.33.0) and run it
 1. Use package manager to install, update, and, in some cases, run ([Docker](https://icloud-photos-downloader.github.io/icloud_photos_downloader/install.html#docker), [PyPI](https://icloud-photos-downloader.github.io/icloud_photos_downloader/install.html#pypi), [AUR](https://icloud-photos-downloader.github.io/icloud_photos_downloader/install.html#aur), [npm](https://icloud-photos-downloader.github.io/icloud_photos_downloader/install.html#npm))
 1. Build and run from the source
 
