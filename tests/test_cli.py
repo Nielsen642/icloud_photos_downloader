@@ -2,12 +2,12 @@ import datetime
 import inspect
 import os
 import shutil
-import zoneinfo
 from argparse import ArgumentError
 from typing import Sequence, Tuple
 from unittest import TestCase
 
 import pytest
+from tzlocal import get_localzone
 
 from icloudpd.cli import format_help, parse
 from icloudpd.config import GlobalConfig, UserConfig
@@ -211,11 +211,13 @@ class CliTestCase(TestCase):
                         list_libraries=False,
                         skip_videos=False,
                         skip_live_photos=False,
-                        xmp_sidecar=False,
                         force_size=False,
                         auto_delete=False,
+                        delete_orphaned=False,
                         folder_structure="{:%Y/%m/%d}",
                         set_exif_datetime=False,
+                        write_metadata_xmp=frozenset(),
+                        write_metadata_exif=frozenset(),
                         smtp_username=None,
                         smtp_password=None,
                         smtp_host="smtp.gmail.com",
@@ -234,6 +236,7 @@ class CliTestCase(TestCase):
                         skip_created_before=None,
                         skip_created_after=None,
                         skip_photos=False,
+                        accept_apple_changes=False,
                     ),
                     UserConfig(
                         directory="def",
@@ -251,11 +254,13 @@ class CliTestCase(TestCase):
                         list_libraries=False,
                         skip_videos=False,
                         skip_live_photos=False,
-                        xmp_sidecar=False,
                         force_size=False,
                         auto_delete=False,
+                        delete_orphaned=False,
                         folder_structure="{:%Y/%m/%d}",
                         set_exif_datetime=False,
+                        write_metadata_xmp=frozenset(),
+                        write_metadata_exif=frozenset(),
                         smtp_username=None,
                         smtp_password=None,
                         smtp_host="smtp.gmail.com",
@@ -274,6 +279,7 @@ class CliTestCase(TestCase):
                         skip_created_before=None,
                         skip_created_after=None,
                         skip_photos=False,
+                        accept_apple_changes=False,
                     ),
                 ],
             ),
@@ -327,11 +333,13 @@ class CliTestCase(TestCase):
                         list_libraries=False,
                         skip_videos=False,
                         skip_live_photos=False,
-                        xmp_sidecar=False,
                         force_size=False,
                         auto_delete=False,
+                        delete_orphaned=False,
                         folder_structure="{:%Y/%m/%d}",
                         set_exif_datetime=False,
+                        write_metadata_xmp=frozenset(),
+                        write_metadata_exif=frozenset(),
                         smtp_username=None,
                         smtp_password=None,
                         smtp_host="smtp.gmail.com",
@@ -348,10 +356,11 @@ class CliTestCase(TestCase):
                         align_raw=RawTreatmentPolicy.AS_IS,
                         file_match_policy=FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX,
                         skip_created_before=datetime.datetime(
-                            year=2025, month=1, day=2, tzinfo=zoneinfo.ZoneInfo(key="Etc/UTC")
-                        ),
+                            year=2025, month=1, day=2
+                        ).astimezone(get_localzone()),
                         skip_created_after=datetime.timedelta(days=2),
                         skip_photos=False,
+                        accept_apple_changes=False,
                     ),
                 ],
             ),

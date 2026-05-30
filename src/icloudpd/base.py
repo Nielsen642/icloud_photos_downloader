@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """Main script that uses Click to parse command-line arguments"""
 
+import base64
+import contextlib
 import datetime
 import getpass
 import itertools
@@ -43,17 +45,24 @@ from icloudpd.authentication import authenticator
 from icloudpd.autodelete import autodelete_photos
 from icloudpd.config import GlobalConfig, UserConfig
 from icloudpd.counter import Counter
+from icloudpd.dir_cache import DirCache
 from icloudpd.email_notifications import send_2sa_notification
 from icloudpd.filename_policies import build_filename_with_policies, create_filename_builder
 from icloudpd.log_level import LogLevel
+from icloudpd.manifest import ManifestDB, ManifestRow
+from icloudpd.metadata_writer import MetadataUpdate
 from icloudpd.mfa_provider import MFAProvider
 from icloudpd.password_provider import PasswordProvider
 from icloudpd.paths import local_download_path, remove_unicode_chars
 from icloudpd.server import serve_app
 from icloudpd.status import Status, StatusExchange
 from icloudpd.string_helpers import parse_timestamp_or_timedelta, truncate_middle
-from icloudpd.xmp_sidecar import generate_xmp_file
-from pyicloud_ipd.asset_version import add_suffix_to_filename, calculate_version_filename
+from icloudpd.xmp_sidecar import build_metadata, generate_xmp_file
+from pyicloud_ipd.asset_version import (
+    AssetVersion,
+    add_suffix_to_filename,
+    calculate_version_filename,
+)
 from pyicloud_ipd.base import PyiCloudService
 from pyicloud_ipd.exceptions import (
     PyiCloudAPIResponseException,
@@ -78,7 +87,7 @@ from pyicloud_ipd.utils import (
     size_to_suffix,
     store_password_in_keyring,
 )
-from pyicloud_ipd.version_size import AssetVersionSize, LivePhotoVersionSize
+from pyicloud_ipd.version_size import AssetVersionSize, LivePhotoVersionSize, version_to_resource
 
 freeze_support()  # fmt: skip # fixing tqdm on macos
 
@@ -99,6 +108,45 @@ def build_filename_cleaner(keep_unicode: bool) -> Callable[[str], str]:
     else:
         # Apply unicode removal in addition to basic cleaning
         return remove_unicode_chars
+
+
+def _generate_dedup_suffix(asset_id: str) -> str:
+    """Generate a deterministic dedup suffix from an asset ID using URL-safe base64."""
+    return base64.urlsafe_b64encode(asset_id.encode("utf-8")).decode("ascii")[:7]
+
+
+def _check_collision(
+    manifest: "ManifestDB",
+    photo_id: str,
+    rel_path: str,
+    download_path: str,
+    directory: str,
+    dir_cache: "DirCache",
+    logger: Logger,
+    asset_resource: str = "resOriginal",
+) -> tuple[str, str, bool, str | None]:
+    """Check if another asset owns this path and self-heal if needed.
+
+    Returns (rel_path, download_path, file_exists, dedup_suffix).
+    If no collision, returns the inputs unchanged with dedup_suffix=None.
+    """
+    path_owner = manifest.lookup_by_path(rel_path)
+    if path_owner is not None and path_owner.asset_id != photo_id:
+        suffix = _generate_dedup_suffix(photo_id)
+        dedup_suffix = f"_{suffix}"
+        new_download_path = add_suffix_to_filename(dedup_suffix, download_path)
+        new_rel_path = os.path.relpath(new_download_path, directory)
+        manifest.update_path(photo_id, manifest.zone_id, asset_resource, new_rel_path)
+        file_exists = dir_cache.isfile(new_download_path)
+        logger.debug(
+            "Collision on %s (owned by %s), deduping %s to %s",
+            rel_path,
+            path_owner.asset_id[:12],
+            photo_id[:12],
+            new_rel_path,
+        )
+        return new_rel_path, new_download_path, file_exists, dedup_suffix
+    return rel_path, download_path, True, None
 
 
 def lp_filename_concatinator(filename: str) -> str:
@@ -238,6 +286,16 @@ def run_with_configs(global_config: GlobalConfig, user_configs: Sequence[UserCon
 
     # Create shared logger
     logger = create_logger(global_config)
+
+    # Check exiftool availability if any user has --write-metadata-exif
+    if any(uc.write_metadata_exif for uc in user_configs):
+        from icloudpd.metadata_writer import ExiftoolNotFoundError, check_exiftool
+        try:
+            ver = check_exiftool()
+            logger.info("exiftool %s found for --write-metadata", ver)
+        except ExiftoolNotFoundError as e:
+            logger.error(str(e))
+            return 1
 
     # Create shared status exchange for web server and progress tracking
     shared_status_exchange = StatusExchange()
@@ -396,6 +454,11 @@ def _process_all_users_once(
                 filename_builder,
             )
 
+            dir_cache = DirCache()
+            manifest: ManifestDB | None = None
+            if user_config.directory is not None and os.path.isdir(user_config.directory):
+                manifest = ManifestDB(user_config.directory)
+                manifest.open()
             downloader = (
                 partial(
                     download_builder,
@@ -406,14 +469,18 @@ def _process_all_users_once(
                     user_config.force_size,
                     global_config.only_print_filenames,
                     user_config.set_exif_datetime,
+                    user_config.write_metadata_exif,
                     user_config.skip_live_photos,
                     user_config.live_photo_size,
                     user_config.dry_run,
                     user_config.file_match_policy,
-                    user_config.xmp_sidecar,
+                    user_config.write_metadata_xmp,
                     lp_filename_generator,
                     filename_builder,
                     user_config.align_raw,
+                    dir_cache,
+                    manifest,
+                    user_config.accept_apple_changes,
                 )
                 if user_config.directory is not None
                 else (lambda _s, _c, _p: False)
@@ -435,17 +502,22 @@ def _process_all_users_once(
 
             # Use core_single_run since we've disabled watch at this level
             logger.info(f"Processing user: {user_config.username}")
-            result = core_single_run(
-                logger,
-                status_exchange,
-                global_config,
-                user_config,
-                password_providers_dict,
-                passer,
-                downloader,
-                notificator,
-                lp_filename_generator,
-            )
+            try:
+                result = core_single_run(
+                    logger,
+                    status_exchange,
+                    global_config,
+                    user_config,
+                    password_providers_dict,
+                    passer,
+                    downloader,
+                    notificator,
+                    lp_filename_generator,
+                    manifest,
+                )
+            finally:
+                if manifest is not None:
+                    manifest.close()
 
             # If any user config fails and we're not in watch mode, return the error code
             if result != 0:
@@ -561,6 +633,252 @@ def skip_created_after_message(
     return f"Skipping {filename}, as it was created {photo.created}, after {target_created_date}."
 
 
+def _extract_manifest_metadata(photo: PhotoAsset, version: AssetVersion) -> Dict[str, Any]:
+    """Extract all metadata fields from a PhotoAsset for manifest.upsert()."""
+    import json as _json  # noqa: I001
+
+    from icloudpd.xmp_sidecar import build_metadata
+
+    fields = photo._asset_record.get("fields", {})
+
+    # Status flags
+    is_favorite = int(fields.get("isFavorite", {}).get("value", 0))
+    is_hidden = int(fields.get("isHidden", {}).get("value", 0))
+    is_deleted = int(fields.get("isDeleted", {}).get("value", 0))
+
+    # Dates
+    asset_date_ms = fields.get("assetDate", {}).get("value")
+    asset_date = None
+    if asset_date_ms is not None:
+        with contextlib.suppress(ValueError, OSError):
+            asset_date = datetime.datetime.fromtimestamp(
+                int(asset_date_ms) / 1000, tz=datetime.timezone.utc
+            ).isoformat()
+
+    added_date_ms = fields.get("addedDate", {}).get("value")
+    added_date = None
+    if added_date_ms is not None:
+        with contextlib.suppress(ValueError, OSError):
+            added_date = datetime.datetime.fromtimestamp(
+                int(added_date_ms) / 1000, tz=datetime.timezone.utc
+            ).isoformat()
+
+    # Dimensions
+    original_width = None
+    original_height = None
+    try:
+        master_fields = photo._master_record.get("fields", {})
+        original_width = int(master_fields["resOriginalWidth"]["value"])
+        original_height = int(master_fields["resOriginalHeight"]["value"])
+    except (KeyError, TypeError, ValueError):
+        pass
+
+    # Duration (video)
+    duration = None
+    duration_val = fields.get("duration", {}).get("value")
+    if duration_val is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            duration = int(duration_val)
+
+    # Item type
+    item_type = None
+    try:
+        item_type_val = photo._master_record.get("fields", {}).get("itemType", {}).get("value")
+        if item_type_val:
+            item_type = str(item_type_val)
+    except (KeyError, TypeError):
+        pass
+
+    # Filename
+    filename = None
+    with contextlib.suppress(KeyError, TypeError, AttributeError):
+        filename = photo.filename
+
+    # Content metadata — reuse XMP's build_metadata for decoded values
+    _xmp_logger = logging.getLogger("icloudpd.manifest.xmp")
+    try:
+        xmp = build_metadata(_xmp_logger, photo._asset_record)
+        title = xmp.Title
+        description = xmp.Description
+        keywords = _json.dumps(xmp.Keywords) if xmp.Keywords else None
+        gps_latitude = xmp.GPSLatitude
+        gps_longitude = xmp.GPSLongitude
+        gps_altitude = xmp.GPSAltitude
+        gps_speed = xmp.GPSSpeed
+        gps_timestamp = xmp.GPSTimeStamp.isoformat() if xmp.GPSTimeStamp else None
+        orientation = xmp.Orientation
+    except Exception:
+        title = description = keywords = None
+        gps_latitude = gps_longitude = gps_altitude = None
+        gps_speed = None
+        gps_timestamp = None
+        orientation = None
+
+    # Timezone offset
+    timezone_offset = fields.get("timeZoneOffset", {}).get("value")
+    if timezone_offset is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            timezone_offset = int(timezone_offset)
+
+    # Asset subtype / HDR / burst metadata
+    asset_subtype = fields.get("assetSubtypeV2", {}).get("value")
+    if asset_subtype is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            asset_subtype = int(asset_subtype)
+
+    hdr_type = fields.get("assetHDRType", {}).get("value")
+    if hdr_type is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            hdr_type = int(hdr_type)
+
+    burst_flags = fields.get("burstFlags", {}).get("value")
+    if burst_flags is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            burst_flags = int(burst_flags)
+
+    burst_flags_ext = fields.get("burstFlagsExt", {}).get("value")
+    if burst_flags_ext is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            burst_flags_ext = int(burst_flags_ext)
+
+    burst_id = fields.get("burstId", {}).get("value")
+    if burst_id is not None:
+        burst_id = str(burst_id)
+
+    # Original orientation from master record
+    original_orientation = None
+    try:
+        master_fields = photo._master_record.get("fields", {})
+        oo_val = master_fields.get("originalOrientation", {}).get("value")
+        if oo_val is not None:
+            original_orientation = int(oo_val)
+    except (KeyError, TypeError, ValueError):
+        pass
+
+    # Full asset record fields as JSON blob
+    raw_fields = _json.dumps(photo._asset_record.get("fields", {}), default=str)
+
+    return {
+        "version_checksum": version.checksum,
+        "change_tag": photo._asset_record.get("recordChangeTag"),
+        "item_type": item_type,
+        "filename": filename,
+        "asset_date": asset_date,
+        "added_date": added_date,
+        "is_favorite": is_favorite,
+        "is_hidden": is_hidden,
+        "is_deleted": is_deleted,
+        "original_width": original_width,
+        "original_height": original_height,
+        "duration": duration,
+        "orientation": orientation,
+        "title": title,
+        "description": description,
+        "keywords": keywords,
+        "gps_latitude": gps_latitude,
+        "gps_longitude": gps_longitude,
+        "gps_altitude": gps_altitude,
+        "gps_speed": gps_speed,
+        "gps_timestamp": gps_timestamp,
+        "timezone_offset": timezone_offset,
+        "asset_subtype": asset_subtype,
+        "hdr_type": hdr_type,
+        "burst_flags": burst_flags,
+        "burst_flags_ext": burst_flags_ext,
+        "burst_id": burst_id,
+        "original_orientation": original_orientation,
+        "raw_fields": raw_fields,
+    }
+
+
+def _metadata_matches_manifest(
+    manifest_row: ManifestRow,
+    update: MetadataUpdate,
+) -> bool:
+    """Check if API metadata matches what's stored in the manifest.
+
+    Used for the optimistic mtime skip: if the API values haven't changed
+    since the last run, and the file hasn't been modified, we can skip
+    the exiftool read+write entirely.
+    """
+    if update.rating is not None and update.rating != (5 if manifest_row.is_favorite else 0):
+        return False
+    if update.title is not None and update.title != (manifest_row.title or ""):
+        return False
+    if update.description is not None and update.description != (manifest_row.description or ""):
+        return False
+    if update.orientation is not None and update.orientation != manifest_row.orientation:
+        return False
+    if update.gps_latitude is not None and manifest_row.gps_latitude is not None:
+        if abs(update.gps_latitude - manifest_row.gps_latitude) > 1e-5:
+            return False
+    elif update.gps_latitude is not None or manifest_row.gps_latitude is not None:
+        return False
+    if update.gps_longitude is not None and manifest_row.gps_longitude is not None:
+        if abs(update.gps_longitude - manifest_row.gps_longitude) > 1e-5:
+            return False
+    elif update.gps_longitude is not None or manifest_row.gps_longitude is not None:
+        return False
+    if update.gps_altitude is not None and manifest_row.gps_altitude is not None:
+        if abs(update.gps_altitude - manifest_row.gps_altitude) > 0.1:
+            return False
+    elif update.gps_altitude is not None or manifest_row.gps_altitude is not None:
+        return False
+    if update.keywords is not None:
+        import json
+        manifest_kw = json.loads(manifest_row.keywords) if manifest_row.keywords else []
+        if sorted(update.keywords) != sorted(manifest_kw):
+            return False
+    return True
+
+
+def _write_exif_with_mtime_check(
+    logger: logging.Logger,
+    manifest: "ManifestDB | None",
+    photo: "PhotoAsset",
+    file_path: str,
+    write_metadata_exif: frozenset[str],
+    dry_run: bool,
+    asset_resource: str,
+) -> None:
+    """Write EXIF metadata with optimistic mtime-based skip.
+
+    If the file's mtime matches the stored value and API metadata hasn't
+    changed, skip the exiftool invocation entirely.
+    """
+    from icloudpd.metadata_writer import (
+        extract_metadata_update,
+    )
+    from icloudpd.metadata_writer import (
+        write_metadata as write_file_metadata,
+    )
+
+    xmp_meta = build_metadata(logger, photo._asset_record)
+    update = extract_metadata_update(photo._asset_record, xmp_meta)
+
+    # Optimistic skip: if we've previously written metadata and nothing changed
+    if manifest is not None:
+        manifest_row = manifest.lookup(photo.id, manifest.zone_id, asset_resource)
+        if manifest_row is not None and manifest_row.file_mtime is not None:
+            try:
+                current_mtime = os.stat(file_path).st_mtime
+            except OSError:
+                current_mtime = None
+            if current_mtime is not None and current_mtime == manifest_row.file_mtime and _metadata_matches_manifest(manifest_row, update):
+                    return  # Skip — file untouched and metadata unchanged
+
+    write_file_metadata(file_path, update, set(write_metadata_exif), dry_run)
+
+    # Record mtime so we can skip exiftool on subsequent runs.
+    # Set after both successful writes AND confirmed no-ops (metadata already correct).
+    if not dry_run and manifest is not None:
+        try:
+            mtime = os.stat(file_path).st_mtime
+            manifest.update_file_mtime(photo.id, manifest.zone_id, asset_resource, mtime)
+        except OSError:
+            pass
+
+
 def download_builder(
     logger: logging.Logger,
     folder_structure: str,
@@ -569,14 +887,18 @@ def download_builder(
     force_size: bool,
     only_print_filenames: bool,
     set_exif_datetime: bool,
+    write_metadata_exif: frozenset[str],
     skip_live_photos: bool,
     live_photo_size: LivePhotoVersionSize,
     dry_run: bool,
     file_match_policy: FileMatchPolicy,
-    xmp_sidecar: bool,
+    write_metadata_xmp: frozenset[str],
     lp_filename_generator: Callable[[str], str],
     filename_builder: Callable[[PhotoAsset], str],
     raw_policy: RawTreatmentPolicy,
+    dir_cache: DirCache,
+    manifest: "ManifestDB | None",
+    accept_apple_changes: bool,
     icloud: PyiCloudService,
     counter: Counter,
     photo: PhotoAsset,
@@ -605,7 +927,7 @@ def download_builder(
             # e.g. ValueError: year=5 is before 1900
             # (https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/122)
             # Just use the Unix epoch
-            created_date = datetime.datetime.fromtimestamp(0)
+            created_date = datetime.datetime.fromtimestamp(0, tz=datetime.timezone.utc)
             date_path = folder_structure.format(created_date)
 
     try:
@@ -660,31 +982,127 @@ def download_builder(
         )
 
         download_path = local_download_path(filename, download_dir)
+        dedup_suffix: str | None = None
 
         original_download_path = None
-        file_exists = os.path.isfile(download_path)
+        file_exists = dir_cache.isfile(download_path)
         if not file_exists and download_size == AssetVersionSize.ORIGINAL:
             # Deprecation - We used to download files like IMG_1234-original.jpg,
             # so we need to check for these.
             # Now we match the behavior of iCloud for Windows: IMG_1234.jpg
             original_download_path = add_suffix_to_filename("-original", download_path)
-            file_exists = os.path.isfile(original_download_path)
+            file_exists = dir_cache.isfile(original_download_path)
 
+        # Compute relative path for manifest — use the actual file path on disk
+        actual_path = original_download_path if original_download_path and file_exists else download_path
+        rel_path = os.path.relpath(actual_path, directory) if manifest else ""
+        asset_res = version_to_resource(download_size)
+
+        dedup_download = False
         if file_exists:
-            if file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX:
-                # for later: this crashes if download-size medium is specified
-                file_size = os.stat(original_download_path or download_path).st_size
+            if manifest is not None:
+                # Identity-based matching: check manifest for this asset
+                manifest_row = manifest.lookup(photo.id, manifest.zone_id, asset_res)
+                if manifest_row is not None:
+                    # Check if this asset actually owns the file
+                    rel_path, download_path, file_exists, dedup_suffix = _check_collision(
+                        manifest, photo.id, rel_path, download_path, directory, dir_cache, logger,
+                        asset_resource=asset_res,
+                    )
+                    dedup_download = dedup_suffix is not None and not file_exists
+                    if dedup_suffix is None and manifest_row.version_size != version.size:
+                        # iCloud has a different version
+                        if accept_apple_changes:
+                            file_exists = False
+                            rel_path = os.path.relpath(download_path, directory)
+                            logger.info(
+                                "%s version changed (manifest: %d, iCloud: %d), re-downloading",
+                                truncate_middle(download_path, 96),
+                                manifest_row.version_size,
+                                version.size,
+                            )
+                        else:
+                            logger.warning(
+                                "%s version changed (manifest: %d, iCloud: %d), "
+                                "use --accept-apple-changes to re-download",
+                                truncate_middle(download_path, 96),
+                                manifest_row.version_size,
+                                version.size,
+                            )
+                    elif dedup_suffix is None:
+                        # No collision, version matches — update metadata if needed
+                        meta = _extract_manifest_metadata(photo, version)
+                        manifest.upsert(
+                            asset_id=photo.id,
+                            zone_id=manifest.zone_id,
+                            local_path=rel_path,
+                            version_size=version.size,
+                            asset_resource=asset_res,
+                            **meta,
+                        )
+                else:
+                    # File exists on disk but not in manifest for this asset
+                    path_owner = manifest.lookup_by_path(rel_path)
+                    if path_owner is not None and path_owner.asset_id != photo.id:
+                        # Another asset owns this file — generate unique filename
+                        suffix = _generate_dedup_suffix(photo.id)
+                        dedup_suffix = f"_{suffix}"
+                        download_path = add_suffix_to_filename(dedup_suffix, download_path)
+                        rel_path = os.path.relpath(download_path, directory)
+                        file_exists = dir_cache.isfile(download_path)
+                        if file_exists:
+                            # Deduped file already exists — adopt it
+                            meta = _extract_manifest_metadata(photo, version)
+                            manifest.upsert(
+                                asset_id=photo.id,
+                                zone_id=manifest.zone_id,
+                                local_path=rel_path,
+                                version_size=version.size,
+                                asset_resource=asset_res,
+                                **meta,
+                            )
+                            logger.debug(
+                                "%s adopted into manifest (deduped)",
+                                truncate_middle(download_path, 96),
+                            )
+                        else:
+                            dedup_download = True
+                    else:
+                        # No owner (orphan file) or this is the first adopter
+                        meta = _extract_manifest_metadata(photo, version)
+                        manifest.upsert(
+                            asset_id=photo.id,
+                            zone_id=manifest.zone_id,
+                            local_path=rel_path,
+                            version_size=version.size,
+                            asset_resource=asset_res,
+                            **meta,
+                        )
+                        logger.debug(
+                            "%s adopted into manifest",
+                            truncate_middle(download_path, 96),
+                        )
+            elif file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX:
+                # Legacy size-based dedup (no manifest available)
+                file_size = dir_cache.stat_size(original_download_path or download_path)
                 photo_size = version.size
                 if file_size != photo_size:
-                    download_path = (f"-{photo_size}.").join(download_path.rsplit(".", 1))
-                    logger.debug("%s deduplicated", truncate_middle(download_path, 96))
-                    file_exists = os.path.isfile(download_path)
+                    download_path = (f"-{photo_size}.").join(
+                        download_path.rsplit(".", 1)
+                    )
+                    logger.debug(
+                        "%s deduplicated", truncate_middle(download_path, 96)
+                    )
+                    file_exists = dir_cache.isfile(download_path)
             if file_exists:
                 counter.increment()
                 logger.debug("%s already exists", truncate_middle(download_path, 96))
 
         if not file_exists:
-            counter.reset()
+            if dedup_download:
+                counter.increment()
+            else:
+                counter.reset()
             if only_print_filenames:
                 print(download_path)
             else:
@@ -725,14 +1143,35 @@ def download_builder(
                         )
                     if not dry_run:
                         download.set_utime(download_path, created_date)
+                        with contextlib.suppress(OSError):
+                            dir_cache.notify_new_file(download_path, os.stat(download_path).st_size)
+                        if manifest is not None:
+                            meta = _extract_manifest_metadata(photo, version)
+                            manifest.upsert(
+                                asset_id=photo.id,
+                                zone_id=manifest.zone_id,
+                                local_path=rel_path,
+                                version_size=version.size,
+                                asset_resource=asset_res,
+                                **meta,
+                            )
                     logger.info("Downloaded %s", truncated_path)
 
-        if xmp_sidecar:
-            generate_xmp_file(logger, download_path, photo._asset_record, dry_run)
+        if write_metadata_xmp:
+                        generate_xmp_file(logger, download_path, photo._asset_record, dry_run, dir_cache)
+
+        if write_metadata_exif and os.path.splitext(download_path.lower())[1] not in (".mov", ".mp4", ".m4v", ".avi"):
+            # Skip in-file metadata for videos — XMP sidecar is the canonical source.
+            # QuickTime Keys metadata is redundant when the sidecar exists.
+            _write_exif_with_mtime_check(
+                logger, manifest, photo, download_path, write_metadata_exif,
+                dry_run, asset_res,
+            )
 
     # Also download the live photo if present
     if not skip_live_photos:
         lp_size = live_photo_size
+        lp_res = version_to_resource(lp_size)
         photo_versions_with_policy = photo.versions_with_raw_policy(raw_policy)
         if lp_size in photo_versions_with_policy:
             version = photo_versions_with_policy[lp_size]
@@ -753,37 +1192,108 @@ def download_builder(
             else:
                 pass
             lp_download_path = os.path.join(download_dir, lp_filename)
+            # Propagate dedup suffix from main photo to live photo
+            if dedup_suffix is not None:
+                lp_download_path = add_suffix_to_filename(dedup_suffix, lp_download_path)
+            lp_rel_path = os.path.relpath(lp_download_path, directory)
 
-            lp_file_exists = os.path.isfile(lp_download_path)
+            lp_file_exists = dir_cache.isfile(lp_download_path)
 
             if only_print_filenames:
+                if lp_file_exists and manifest is not None:
+                    # Check if version changed — need to print the filename for re-download
+                    lp_manifest_row = manifest.lookup(photo.id, manifest.zone_id, lp_res)
+                    if lp_manifest_row is not None and lp_manifest_row.version_size != version.size:
+                        lp_file_exists = False
                 if not lp_file_exists:
                     print(lp_download_path)
                 # Handle deduplication case for only_print_filenames
-                if (
-                    lp_file_exists
-                    and file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX
-                ):
-                    lp_file_size = os.stat(lp_download_path).st_size
-                    lp_photo_size = version.size
-                    if lp_file_size != lp_photo_size:
-                        lp_download_path = (f"-{lp_photo_size}.").join(
-                            lp_download_path.rsplit(".", 1)
-                        )
-                        logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
-                        # Print the deduplicated filename but don't download
-                        print(lp_download_path)
-            else:
-                if lp_file_exists:
-                    if file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX:
-                        lp_file_size = os.stat(lp_download_path).st_size
+                if lp_file_exists and manifest is None and file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX:
+                        lp_file_size = dir_cache.stat_size(lp_download_path)
                         lp_photo_size = version.size
                         if lp_file_size != lp_photo_size:
                             lp_download_path = (f"-{lp_photo_size}.").join(
                                 lp_download_path.rsplit(".", 1)
                             )
                             logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
-                            lp_file_exists = os.path.isfile(lp_download_path)
+                            # Print the deduplicated filename but don't download
+                            print(lp_download_path)
+            else:
+                if lp_file_exists:
+                    if manifest is not None:
+                        lp_manifest_row = manifest.lookup(photo.id, manifest.zone_id, lp_res)
+                        if lp_manifest_row is not None:
+                            # Check if this asset owns the LP file
+                            lp_rel_path, lp_download_path, lp_file_exists, lp_dedup = _check_collision(
+                                manifest, photo.id, lp_rel_path, lp_download_path, directory, dir_cache, logger,
+                                asset_resource=lp_res,
+                            )
+                            if lp_dedup is not None:
+                                # Collision handled — propagate suffix
+                                if dedup_suffix is None:
+                                    dedup_suffix = lp_dedup
+                            elif lp_manifest_row.version_size != version.size:
+                                logger.debug(
+                                    "%s version changed (manifest: %d, iCloud: %d), re-downloading",
+                                    truncate_middle(lp_download_path, 96),
+                                    lp_manifest_row.version_size,
+                                    version.size,
+                                )
+                                lp_file_exists = False
+                            else:
+                                # Version matches — update metadata
+                                meta = _extract_manifest_metadata(photo, version)
+                                manifest.upsert(
+                                    asset_id=photo.id,
+                                    zone_id=manifest.zone_id,
+                                    local_path=lp_rel_path,
+                                    version_size=version.size,
+                                    asset_resource=lp_res,
+                                    **meta,
+                                )
+                        else:
+                            # File exists on disk but not in manifest for this asset
+                            lp_path_owner = manifest.lookup_by_path(lp_rel_path)
+                            if lp_path_owner is not None and lp_path_owner.asset_id != photo.id:
+                                # Another asset owns this LP file — generate unique filename
+                                lp_dedup = dedup_suffix or f"_{_generate_dedup_suffix(photo.id)}"
+                                lp_download_path = add_suffix_to_filename(lp_dedup, lp_download_path)
+                                lp_rel_path = os.path.relpath(lp_download_path, directory)
+                                lp_file_exists = dir_cache.isfile(lp_download_path)
+                                if lp_file_exists:
+                                    meta = _extract_manifest_metadata(photo, version)
+                                    manifest.upsert(
+                                        asset_id=photo.id,
+                                        zone_id=manifest.zone_id,
+                                        local_path=lp_rel_path,
+                                        version_size=version.size,
+                                        asset_resource=lp_res,
+                                        **meta,
+                                    )
+                                    logger.debug(
+                                        "%s adopted into manifest (deduped)",
+                                        truncate_middle(lp_download_path, 96),
+                                    )
+                            else:
+                                # Adopt existing file into manifest
+                                meta = _extract_manifest_metadata(photo, version)
+                                manifest.upsert(
+                                    asset_id=photo.id,
+                                    zone_id=manifest.zone_id,
+                                    local_path=lp_rel_path,
+                                    version_size=version.size,
+                                    asset_resource=lp_res,
+                                    **meta,
+                                )
+                    elif file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX:
+                        lp_file_size = dir_cache.stat_size(lp_download_path)
+                        lp_photo_size = version.size
+                        if lp_file_size != lp_photo_size:
+                            lp_download_path = (f"-{lp_photo_size}.").join(
+                                lp_download_path.rsplit(".", 1)
+                            )
+                            logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
+                            lp_file_exists = dir_cache.isfile(lp_download_path)
                     if lp_file_exists:
                         logger.debug("%s already exists", truncate_middle(lp_download_path, 96))
                 if not lp_file_exists:
@@ -801,7 +1311,28 @@ def download_builder(
                     )
                     success = download_result and success
                     if download_result:
+                        if not dry_run:
+                            with contextlib.suppress(OSError):
+                                dir_cache.notify_new_file(lp_download_path, os.stat(lp_download_path).st_size)
+                            if manifest is not None:
+                                meta = _extract_manifest_metadata(photo, version)
+                                manifest.upsert(
+                                    asset_id=photo.id,
+                                    zone_id=manifest.zone_id,
+                                    local_path=lp_rel_path,
+                                    version_size=version.size,
+                                    asset_resource=lp_res,
+                                    **meta,
+                                )
                         logger.info("Downloaded %s", truncated_path)
+
+            # Write metadata to the live photo MOV (mirrors main photo at lines 1077-1083)
+            if not only_print_filenames and dir_cache.isfile(lp_download_path) and write_metadata_xmp:
+                generate_xmp_file(logger, lp_download_path, photo._asset_record, dry_run, dir_cache)
+
+                # Live photo companion MOVs: XMP sidecar is the canonical metadata
+                # source. In-file QuickTime Keys metadata is redundant — skip exiftool.
+
     return success
 
 
@@ -872,6 +1403,57 @@ def asset_type_skip_message(
     return f"Skipping {filename}, only downloading {photo_video_phrase}. (Item type was: {photo.item_type})"
 
 
+def delete_orphaned(
+    logger: logging.Logger,
+    manifest: "ManifestDB",
+    directory: str,
+    seen_asset_ids: set[str],
+    delete: bool,
+    dry_run: bool,
+) -> None:
+    """Check for orphaned manifest entries and optionally delete them."""
+    orphans = manifest.find_orphaned(seen_asset_ids)
+    if not orphans:
+        return
+
+    orphan_count = len(orphans)
+    unique_assets = len({o.asset_id for o in orphans})
+
+    if not delete:
+        logger.warning(
+            "Found %d orphaned files (%d assets) not in iCloud library. "
+            "Use --delete-orphaned to clean up.",
+            orphan_count,
+            unique_assets,
+        )
+        return
+
+    logger.info(
+        "Deleting %d orphaned files (%d assets) not in iCloud library...",
+        orphan_count,
+        unique_assets,
+    )
+    deleted = 0
+    for orphan in orphans:
+        file_path = os.path.join(directory, orphan.local_path)
+        xmp_path = file_path + ".xmp"
+        if dry_run:
+            logger.info("[DRY RUN] Would delete orphaned %s", file_path)
+        else:
+            for path in (file_path, xmp_path):
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                        logger.info("Deleted orphaned %s", path)
+                    except OSError as e:
+                        logger.warning("Failed to delete %s: %s", path, e)
+            manifest.remove(orphan.asset_id, orphan.zone_id, orphan.asset_resource)
+            deleted += 1
+    if not dry_run:
+        manifest.flush()
+        logger.info("Orphan cleanup complete: %d entries removed", deleted)
+
+
 def core_single_run(
     logger: logging.Logger,
     status_exchange: StatusExchange,
@@ -884,6 +1466,7 @@ def core_single_run(
     downloader: Callable[[PyiCloudService, Counter, PhotoAsset], bool],
     notificator: Callable[[], None],
     lp_filename_generator: Callable[[str], str],
+    manifest: ManifestDB | None = None,
 ) -> int:
     """Download all iCloud photos to a local directory for a single execution (no watch loop)"""
 
@@ -947,6 +1530,10 @@ def core_single_run(
                 else:
                     library_object = icloud.photos
 
+                # Set manifest zone_id for this library
+                if manifest is not None:
+                    manifest.zone_id = library_object.zone_id.get("zoneName", "PrimarySync")
+
                 if user_config.list_albums:
                     print("Albums:")
                     album_titles = [str(a) for a in library_object.albums.values()]
@@ -987,6 +1574,8 @@ def core_single_run(
                         return sum(inp)
 
                     photos_count: int | None = compose(sum_, album_lengths)(albums)
+                    seen_asset_ids: set[str] = set()
+                    iteration_complete = False
                     for photo_album in albums:
                         photos_enumerator: Iterable[PhotoAsset] = photo_album
 
@@ -1071,6 +1660,7 @@ def core_single_run(
 
                         for item in photos_bar:
                             try:
+                                seen_asset_ids.add(item.id)
                                 if should_break(consecutive_files_found):
                                     logger.info(
                                         "Found %s consecutive previously downloaded photos. Exiting",
@@ -1172,6 +1762,11 @@ def core_single_run(
                             logger.info(message)
                             status_exchange.get_progress().photos_last_message = message
                         status_exchange.get_progress().reset()
+                        # Flush manifest writes after each album
+                        if manifest is not None:
+                            manifest.flush()
+
+                    iteration_complete = not status_exchange.get_progress().cancel
 
                     if user_config.auto_delete:
                         autodelete_photos(
@@ -1183,9 +1778,20 @@ def core_single_run(
                             user_config.sizes,
                             lp_filename_generator,
                             user_config.align_raw,
+                            manifest=manifest,
                         )
                     else:
                         pass
+
+                    if manifest is not None and iteration_complete:
+                        delete_orphaned(
+                            logger,
+                            manifest,
+                            directory,
+                            seen_asset_ids,
+                            delete=user_config.delete_orphaned,
+                            dry_run=user_config.dry_run,
+                        )
         except PyiCloudFailedLoginException as error:
             logger.info(error)
             dump_responses(logger.debug, captured_responses)

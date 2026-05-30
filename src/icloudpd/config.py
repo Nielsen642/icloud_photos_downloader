@@ -27,11 +27,13 @@ class _DefaultConfig:
     list_libraries: bool
     skip_videos: bool
     skip_live_photos: bool
-    xmp_sidecar: bool
     force_size: bool
     auto_delete: bool
+    delete_orphaned: bool
     folder_structure: str
     set_exif_datetime: bool
+    write_metadata_xmp: frozenset[str]
+    write_metadata_exif: frozenset[str]
     smtp_username: str | None
     smtp_password: str | None
     smtp_host: str
@@ -50,6 +52,7 @@ class _DefaultConfig:
     skip_created_before: datetime.datetime | datetime.timedelta | None
     skip_created_after: datetime.datetime | datetime.timedelta | None
     skip_photos: bool
+    accept_apple_changes: bool
 
 
 @dataclass(kw_only=True)

@@ -1,6 +1,3 @@
-# This workflow will install Python dependencies, run tests and lint with a single version of Python
-# For more information see: https://help.github.com/actions/language-and-framework-guides/using-python-with-github-actions
-
 name: Quality Checks
 
 on:
@@ -8,14 +5,11 @@ on:
     branches:
       - '**'
   pull_request:
-    # branches: [ master ]
   workflow_dispatch:
 
 jobs:
   skip_check:
-    # continue-on-error: true # Uncomment once integration is finished
-    runs-on: ubuntu-22.04
-    # Map a step output to a job output
+    runs-on: ubuntu-24.04
     outputs:
       should_skip: ${{ steps.skip_check.outputs.should_skip }}
     steps:
@@ -30,146 +24,128 @@ jobs:
   lint:
     needs: skip_check
     if: needs.skip_check.outputs.should_skip != 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13']
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
-    - uses: actions/checkout@v4
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+    - uses: actions/checkout@v6
+    - uses: astral-sh/setup-uv@v5
       with:
-        python-version: ${{ matrix.python-version }}
-    - name: Install Test dependencies
-      run: >
-        python3 -m pip install --disable-pip-version-check -r requirements-pip.txt &&
-        pip3 install --disable-pip-version-check . --group test
-
+        enable-cache: true
+    - name: Install dependencies
+      run: uv sync --group test
     - name: Lint
-      run: |
-        scripts/lint
+      run: uv run ruff check --ignore "E402"
 
-  type_check: 
+  type_check:
     needs: skip_check
     if: needs.skip_check.outputs.should_skip != 'true'
-    runs-on: ubuntu-22.04
-    strategy: 
-      matrix: 
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13']
-    steps: 
-    - uses: actions/checkout@v4 
-    - name: Set up Python ${{ matrix.python-version }} 
-      uses: actions/setup-python@v5 
-      with: 
-        python-version: ${{ matrix.python-version }} 
-        cache: 'pip' 
-    - name: Install Test dependencies 
-      run: > 
-        python3 -m pip install --disable-pip-version-check -r requirements-pip.txt &&
-        pip3 install --disable-pip-version-check . --group test
-    - name: Type Check 
-      run: | 
-        scripts/type_check 
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps:
+    - uses: actions/checkout@v6
+    - uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+    - name: Install dependencies
+      run: uv sync --group test
+    - name: Type Check
+      run: uv run python -m mypy src tests --strict --python-version 3.10
 
   patch_version:
     needs: skip_check
     if: needs.skip_check.outputs.should_skip != 'true'
     uses: ./.github/workflows/patch-version.yml
 
-  test: 
+  test:
     needs: [skip_check, patch_version]
     if: needs.skip_check.outputs.should_skip != 'true'
-    runs-on: ubuntu-22.04
-    strategy: 
-      matrix: 
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13']
-    steps: 
-    - name: Install Locales for Tests
-      run: | 
-        sudo apt-get update && sudo apt-get -y install locales locales-all
-
-    - uses: actions/checkout@v4 
-
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps:
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update && sudo apt-get -y install locales locales-all libimage-exiftool-perl
+    - uses: actions/checkout@v6
     - name: Download version info
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v5
       with:
         name: icloudpd-version-info
         path: |
           src/foundation
-
-    - name: Set up Python ${{ matrix.python-version }} 
-      uses: actions/setup-python@v5 
-      with: 
-        python-version: ${{ matrix.python-version }} 
-        cache: 'pip' 
-    
-    - name: Install Test dependencies 
-      run: >
-        python3 -m pip install --disable-pip-version-check -r requirements-pip.txt && 
-        pip3 install --disable-pip-version-check . --group test
- 
+    - uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+    - name: Install dependencies
+      run: uv sync --group test
     - name: Test
-      run: |
-        scripts/test
+      run: uv run python -m pytest --cov=icloudpd --cov-report html --cov-report term-missing --numprocesses auto
 
-  test_non_linux: 
+  test_non_linux:
     needs: [skip_check, patch_version]
     if: needs.skip_check.outputs.should_skip != 'true'
-    runs-on: ${{ matrix.os }} 
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
-    strategy: 
+    strategy:
       fail-fast: false
-      matrix: 
+      matrix:
         python-version: [3.13]
-        os: 
-          - "macos-13"
+        os:
+          - "macos-15"
           - "macos-14"
           - "windows-2025"
-          - "windows-2022"
-    steps: 
-
-    - uses: actions/checkout@v4 
-
+          - "windows-2025"
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps:
+    - uses: actions/checkout@v6
     - name: Download version info
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v5
       with:
         name: icloudpd-version-info
         path: |
           src/foundation
-
-    - name: Set up Python ${{ matrix.python-version }} 
-      uses: actions/setup-python@v5 
-      with: 
-        python-version: ${{ matrix.python-version }} 
-        cache: 'pip' 
-    
-    - name: Install Test dependencies 
-      run: > 
-        python3 -m pip install --disable-pip-version-check -r requirements-pip.txt &&
-        pip3 install --disable-pip-version-check . --group test
- 
-    - name: Test
+    - name: Install exiftool
       run: |
-        scripts/test
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          brew install exiftool
+        elif [ "$RUNNER_OS" = "Windows" ]; then
+          choco install exiftool -y
+        fi
+    - uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+    - name: Install dependencies
+      run: uv sync --group test
+    - name: Test
+      run: uv run python -m pytest --cov=icloudpd --cov-report html --cov-report term-missing --numprocesses auto
 
   get_version:
     needs: skip_check
     if: needs.skip_check.outputs.should_skip != 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v4
-
+    - uses: actions/checkout@v6
     - name: Retrieve version
       id: get_version
       run: |
         echo icloudpd_version=$(scripts/get_version) >> $GITHUB_OUTPUT
-
     - name: Log version
       run: |
         echo "icloudpd_version=${{steps.get_version.outputs.icloudpd_version}}"
-
     outputs:
       icloudpd_version: ${{steps.get_version.outputs.icloudpd_version}}
 
@@ -179,5 +155,3 @@ jobs:
     uses: ./.github/workflows/extract-changelog.yml
     with:
       icloudpd_version: ${{needs.get_version.outputs.icloudpd_version}}
-
-        

@@ -13,6 +13,7 @@ from typing import Any, NamedTuple
 from xml.etree import ElementTree
 
 from foundation import version_info
+from icloudpd.dir_cache import DirCache
 
 exif_tool = None
 
@@ -29,17 +30,30 @@ class XMPMetadata(NamedTuple):
     GPSLatitude: float | None
     GPSLongitude: float | None
     GPSSpeed: float | None
+    GPSHPositioningError: float | None
     GPSTimeStamp: datetime | None
     CreateDate: datetime | None
     Rating: int | None
 
 
 def generate_xmp_file(
-    logger: logging.Logger, download_path: str, asset_record: dict[str, Any], dry_run: bool
+    logger: logging.Logger,
+    download_path: str,
+    asset_record: dict[str, Any],
+    dry_run: bool,
+    dir_cache: DirCache | None = None,
 ) -> None:
     sidecar_path: str = download_path + ".xmp"
+
+    # Use dir_cache for existence/size checks to avoid per-file network stat calls
+    sidecar_exists = dir_cache.exists(sidecar_path) if dir_cache else os.path.exists(sidecar_path)
+    sidecar_size = 0
+    if sidecar_exists:
+        sidecar_size = dir_cache.getsize(sidecar_path) if dir_cache else os.path.getsize(sidecar_path)
+
     can_write_file: bool = True
-    if os.path.exists(sidecar_path) and os.path.getsize(sidecar_path) != 0:
+    if sidecar_exists and sidecar_size != 0:
+        # Sidecar exists — check if it was created by icloudpd before overwriting
         can_write_file = False
         try:
             root = ElementTree.parse(sidecar_path).getroot()
@@ -53,41 +67,56 @@ def generate_xmp_file(
             else:
                 can_write_file = True
         except ElementTree.ParseError as e:
-            logger.info(f"Not overwriting XMP file {sidecar_path} due to parser error: {e}")
-
-    # decode asset record fields
-    # for k in asset_record['fields']:
-    #    if asset_record["fields"][k]['type'] == "ENCRYPTED_BYTES":
-    #         try:
-    #             asset_record["fields"][k]['decoded'] = plistlib.loads(base64.b64decode(asset_record['fields'][k]['value']), fmt=plistlib.FMT_BINARY)
-    #         except plistlib.InvalidFileException:
-    #             try:
-    #                 asset_record["fields"][k]['decoded'] =  json.loads(zlib.decompress(base64.b64decode(asset_record['fields'][k]['value']),-zlib.MAX_WBITS))
-    #             except Exception as e:
-    #                 asset_record["fields"][k]['decoded'] = base64.b64decode(asset_record['fields'][k]['value']).decode("utf-8")
-    # json.dump(asset_record["fields"],         open(download_path + ".ar.json", "w"),         indent=4,        default=str,        sort_keys=True)
+            # If the corrupt file was created by icloudpd, regenerate it
+            try:
+                with open(sidecar_path, "rb") as f:
+                    raw = f.read()
+                if b"icloudpd" in raw:
+                    logger.info(f"Regenerating corrupt icloudpd XMP file {sidecar_path}: {e}")
+                    can_write_file = True
+                else:
+                    logger.info(
+                        f"Not overwriting XMP file {sidecar_path} due to parser error: {e}"
+                    )
+            except OSError:
+                logger.info(f"Not overwriting XMP file {sidecar_path} due to parser error: {e}")
 
     if can_write_file:
-        xmp_metadata: XMPMetadata = build_metadata(asset_record)
+        xmp_metadata: XMPMetadata = build_metadata(logger, asset_record)
         xml_doc: ElementTree.Element = generate_xml(xmp_metadata)
         if not dry_run:
-            # Write the XML to the file
-            with open(sidecar_path, "wb") as f:
-                f.write(ElementTree.tostring(xml_doc, encoding="utf-8", xml_declaration=True))
+            # Write the XML to the file atomically
+            new_content = ElementTree.tostring(xml_doc, encoding="utf-8", xml_declaration=True)
+            tmp_path = sidecar_path + ".tmp"
+            with open(tmp_path, "wb") as f:
+                f.write(new_content)
+            os.replace(tmp_path, sidecar_path)
+            if dir_cache:
+                dir_cache.notify_new_file(sidecar_path, len(new_content))
 
 
-def build_metadata(asset_record: dict[str, Any]) -> XMPMetadata:
+def build_metadata(logger: logging.Logger, asset_record: dict[str, Any]) -> XMPMetadata:
     """Build XMP metadata from asset record"""
 
     title = None
     if "captionEnc" in asset_record["fields"]:
-        title = base64.b64decode(asset_record["fields"]["captionEnc"]["value"]).decode("utf-8")
+        caption_value = asset_record["fields"]["captionEnc"].get("value", "")
+        if caption_value:
+            try:
+                title = base64.b64decode(caption_value).decode("utf-8")
+            except (ValueError, TypeError, UnicodeDecodeError) as e:
+                logger.warning("Error decoding caption: %s", e)
+                title = None
 
     description = None
     if "extendedDescEnc" in asset_record["fields"]:
-        description = base64.b64decode(asset_record["fields"]["extendedDescEnc"]["value"]).decode(
-            "utf-8"
-        )
+        desc_value = asset_record["fields"]["extendedDescEnc"].get("value", "")
+        if desc_value:
+            try:
+                description = base64.b64decode(desc_value).decode("utf-8")
+            except (ValueError, TypeError, UnicodeDecodeError) as e:
+                logger.warning("Error decoding description: %s", e)
+                description = None
 
     # adjustementSimpleDataEnc can be one of three formats:
     # - a binary plist - starting with 'bplist00' ( YnBsaXN0MD once encoded), seemingly used for some videos metadata (slow motion range etc)
@@ -122,24 +151,43 @@ def build_metadata(asset_record: dict[str, Any]) -> XMPMetadata:
         digital_source_type = "screenCapture"
 
     keywords = None
-    if "keywordsEnc" in asset_record["fields"] and len(asset_record["fields"]["keywordsEnc"]) > 0:
-        keywords = plistlib.loads(
-            base64.b64decode(asset_record["fields"]["keywordsEnc"]["value"]),
-        )
+    if "keywordsEnc" in asset_record["fields"]:
+        kw_value = asset_record["fields"]["keywordsEnc"].get("value", "")
+        if kw_value:
+            try:
+                keywords = plistlib.loads(base64.b64decode(kw_value))
+            except (plistlib.InvalidFileException, ValueError, TypeError, AttributeError) as e:
+                logger.warning("Error decoding keywords: %s", e)
+                keywords = None
 
     if "locationEnc" in asset_record["fields"]:
-        location = plistlib.loads(
-            base64.b64decode(asset_record["fields"]["locationEnc"]["value"]),
-        )
-        gps_altitude = location.get("alt")
-        gps_latitude = location.get("lat")
-        gps_longitude = location.get("lon")
-        gps_speed = location.get("speed")
-        gps_timestamp = (
-            location.get("timestamp") if isinstance(location.get("timestamp"), datetime) else None
-        )
+        loc_value = asset_record["fields"]["locationEnc"].get("value", "")
+        if loc_value:
+            try:
+                location = plistlib.loads(base64.b64decode(loc_value))
+                gps_altitude = location.get("alt")
+                gps_latitude = location.get("lat")
+                gps_longitude = location.get("lon")
+                gps_speed = location.get("speed")
+                h_acc = location.get("horzAcc")
+                gps_h_accuracy = float(h_acc) if h_acc is not None and h_acc > 0 else None
+                gps_timestamp = (
+                    location.get("timestamp")
+                    if isinstance(location.get("timestamp"), datetime)
+                    else None
+                )
+            except (plistlib.InvalidFileException, ValueError, TypeError, AttributeError) as e:
+                logger.warning("Error decoding location: %s", e)
+                gps_altitude, gps_latitude, gps_longitude, gps_speed, gps_h_accuracy, gps_timestamp = (
+                    None, None, None, None, None, None,
+                )
+        else:
+            gps_altitude, gps_latitude, gps_longitude, gps_speed, gps_h_accuracy, gps_timestamp = (
+                None, None, None, None, None, None,
+            )
     else:
-        gps_altitude, gps_latitude, gps_longitude, gps_speed, gps_timestamp = (
+        gps_altitude, gps_latitude, gps_longitude, gps_speed, gps_h_accuracy, gps_timestamp = (
+            None,
             None,
             None,
             None,
@@ -184,6 +232,7 @@ def build_metadata(asset_record: dict[str, Any]) -> XMPMetadata:
         GPSLatitude=gps_latitude,
         GPSLongitude=gps_longitude,
         GPSSpeed=gps_speed,
+        GPSHPositioningError=gps_h_accuracy,
         GPSTimeStamp=gps_timestamp,
         CreateDate=create_date,
         Rating=rating,
@@ -266,20 +315,24 @@ def generate_xml(metadata: XMPMetadata) -> ElementTree.Element:
         for keyword in metadata.Keywords:
             ElementTree.SubElement(seq, "rdf:li").text = keyword
 
-    if metadata.GPSAltitude:
+    if metadata.GPSAltitude is not None:
         ElementTree.SubElement(description_exif, "exif:GPSAltitude").text = str(
             metadata.GPSAltitude
         )
-    if metadata.GPSLatitude:
+    if metadata.GPSLatitude is not None:
         ElementTree.SubElement(description_exif, "exif:GPSLatitude").text = str(
             metadata.GPSLatitude
         )
-    if metadata.GPSLongitude:
+    if metadata.GPSLongitude is not None:
         ElementTree.SubElement(description_exif, "exif:GPSLongitude").text = str(
             metadata.GPSLongitude
         )
-    if metadata.GPSSpeed:
+    if metadata.GPSSpeed is not None:
         ElementTree.SubElement(description_exif, "exif:GPSSpeed").text = str(metadata.GPSSpeed)
+    if metadata.GPSHPositioningError is not None:
+        ElementTree.SubElement(description_exif, "exif:GPSHPositioningError").text = str(
+            metadata.GPSHPositioningError
+        )
     if metadata.GPSTimeStamp:
         ElementTree.SubElement(
             description_exif, "exif:GPSTimeStamp"
